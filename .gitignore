@@ -1,0 +1,5 @@
+# MikroTik WireGuard config generator
+# Prevent sensitive and generated files from being committed
+
+wg_defaults
+wg-clients/
