@@ -1,7 +1,8 @@
 #!/bin/bash
+set -euo pipefail
 
 # =====================================================================
-# WireGuard Tunnel Generator - Improved Edition v4 (PostUp/PostDown)
+# WireGuard Tunnel Generator
 # Based on: https://github.com/bitcanon/wireguard-tunnel-generator
 # Enhancements: Config variables, PSK support, RouterOS peer output (with name & responder),
 #               robust QR detection, full validation, IPv6, error handling, PostUp/PostDown.
@@ -14,6 +15,8 @@
 
 # Internal vars
 VERBOSE=0
+HAS_QR=false
+HAS_IPCALC=false
 FW_PUBLIC_KEY=""
 FW_PRIVATE_KEY=""
 CLIENT_NAME=""
@@ -35,10 +38,104 @@ GREEN='\033[0;32m'
 YELLOW='\033[1;33m'
 NC='\033[0m'
 
+# Validate config file for security (B.2)
+validate_config_file() {
+    local cfg="$1"
+    if [ ! -f "$cfg" ]; then return 0; fi
+
+    # Check for dangerous shell patterns: command substitution, backticks, or direct execution keywords
+    if grep -qE '(\$\(|\`|eval\s*\(|exec\s*\()' "$cfg"; then
+        echo -e "${RED}Error: Security violation in config file '$cfg'.${NC}" >&2
+        echo -e "${RED}Config files must contain simple KEY=VALUE assignments only.${NC}" >&2
+        exit 1
+    fi
+
+    # Ensure all non-comment lines look like variable assignments
+    while IFS= read -r line || [ -n "$line" ]; do
+        # Skip empty lines and comments
+        [[ -z "${line// }" ]] && continue
+        [[ "$line" =~ ^[[:space:]]*# ]] && continue
+
+        if [[ ! "$line" =~ ^[[:space:]]*[A-Z_]+= ]]; then
+            echo -e "${RED}Error: Invalid line in config file '$cfg': $line${NC}" >&2
+            echo -e "${RED}Lines must be comments or simple KEY=VALUE assignments.${NC}" >&2
+            exit 1
+        fi
+    done < "$cfg"
+}
+
+# Verify an existing WireGuard configuration (B.3)
+verify_wg_config() {
+    local cfg="$1"
+    if [ ! -f "$cfg" ]; then
+        echo -e "${RED}Error: File '$cfg' not found.${NC}" >&2
+        exit 1
+    fi
+
+    local errors=0
+
+    # Structural Check
+    if ! grep -q "\[Interface\]" "$cfg"; then
+        echo -e "${RED}Error: Missing [Interface] section.${NC}" >&2
+        ((errors++))
+    fi
+    if ! grep -q "\[Peer\]" "$cfg"; then
+        echo -e "${RED}Error: Missing [Peer] section.${NC}" >&2
+        ((errors++))
+    fi
+
+    # Key Validation (Base64 length 44)
+    local pk=$(grep "^PrivateKey =" "$cfg" | cut -d'=' -f2 | tr -d ' "')
+    if [[ -n "$pk" && ! "$pk" =~ ^[A-Za-z0-9+/]{43}=$ ]]; then
+        echo -e "${RED}Error: Invalid PrivateKey format.${NC}" >&2
+        ((errors++))
+    fi
+
+    local pub=$(grep "^PublicKey =" "$cfg" | cut -d'=' -f2 | tr -d ' "')
+    if [[ -n "$pub" && ! "$pub" =~ ^[A-Za-z0-9+/]{43}=$ ]]; then
+        echo -e "${RED}Error: Invalid PublicKey format.${NC}" >&2
+        ((errors++))
+    fi
+
+    # Network Validation
+    local addr=$(grep "^Address =" "$cfg" | cut -d'=' -f2 | tr -d ' "')
+    if [[ -n "$addr" ]] && ! validate_ip_cidr "$addr"; then
+        echo -e "${RED}Error: Invalid Address IP/CIDR: $addr${NC}" >&2
+        ((errors++))
+    fi
+
+    local alips=$(grep "^AllowedIPs =" "$cfg" | cut -d'=' -f2 | tr -d ' "')
+    if [[ -n "$alips" ]]; then
+        # AllowedIPs can be a comma-separated list; check each one
+        IFS=',' read -ra ADDR_ARRAY <<< "$alips"
+        for i in "${ADDR_ARRAY[@]}"; do
+            if ! validate_ip_cidr "$i"; then
+                echo -e "${RED}Error: Invalid AllowedIPs entry: $i${NC}" >&2
+                ((errors++))
+            fi
+        done
+    fi
+
+    # Endpoint check
+    local end=$(grep "^Endpoint =" "$cfg" | cut -d'=' -f2 | tr -d ' "')
+    if [[ -n "$end" && ! "$end" =~ .+: ]]; then
+        echo -e "${RED}Error: Invalid Endpoint format (expected host:port).${NC}" >&2
+        ((errors++))
+    fi
+
+    if [ $errors -eq 0 ]; then
+        echo -e "${GREEN}Configuration '$cfg' is valid.${NC}"
+        return 0
+    else
+        echo -e "${RED}Configuration '$cfg' has $errors error(s).${NC}" >&2
+        return 1
+    fi
+}
+
 # Dependency check
 check_deps() {
     command -v wg >/dev/null 2>&1 || { echo -e "${RED}Error: 'wg' (wireguard-tools) not found. Install it.${NC}"; exit 1; }
-    if which qrencode >/dev/null 2>&1; then
+    if command -v qrencode >/dev/null 2>&1; then
         HAS_QR=true
     else
         echo -e "${YELLOW}Warning: 'qrencode' not found (tried 'which qrencode'). QR code generation disabled.${NC}"
@@ -54,7 +151,7 @@ check_deps() {
 
 # Verbose print
 vprint() {
-    if [ $VERBOSE -eq 1 ]; then
+    if [ "$VERBOSE" -eq 1 ]; then
         echo -e "${YELLOW}[DEBUG]${NC} $1" >&2
     fi
 }
@@ -75,7 +172,7 @@ validate_ip_cidr() {
 }
 
 # Parse args
-while getopts "a:d:D:e:n:p:P:rs:uU:vc:h" opt; do
+while getopts "a:d:D:e:n:p:P:rs:uU:vc:Vh" opt; do
     case $opt in
         a) ALLOWED_IPS="$OPTARG" ;;
         d) DNS_SERVERS="$OPTARG" ;;
@@ -98,29 +195,35 @@ while getopts "a:d:D:e:n:p:P:rs:uU:vc:h" opt; do
            echo "  -U <postup>       Custom PostUp command (overrides default)"
            echo "  -v                Verbose mode"
            echo "  -c <file>         Load defaults from config file (e.g., ~/.wg_defaults)"
+           echo "  -V <file>         Verify an existing WireGuard config file"
            echo "  -h                This help"
            echo ""
-           echo "Default PostUp sets DNS routing domain for split DNS resolution."
-           echo "Default PostDown reverts DNS settings when disconnecting."
+           echo "Default PostUp sets DNS routing and revert on disconnect."
            exit 0 ;;
         n) CLIENT_NAME="$OPTARG" ;;
         p) FW_PUBLIC_KEY="$OPTARG" ;;
         P) CUSTOM_POSTDOWN="$OPTARG" ;;
         r) RESPONDER=true ;;
-        s) PSK="$OPTARG" ;;
+        s)
+            echo -e "${YELLOW}Warning: Providing PSK on the command line may expose it in process listings (ps aux) and shell history.${NC}" >&2
+            PSK="$OPTARG"
+            ;;
         u) ENABLE_POSTUP=false ;;
         U) CUSTOM_POSTUP="$OPTARG" ;;
         v) VERBOSE=1 ;;
         c) CONFIG_FILE="$OPTARG" ;;
+        V)
+           verify_wg_config "$OPTARG"
+           exit 0 ;;
         *) echo "Invalid option: -$OPTARG" >&2; exit 1 ;;
     esac
 done
 shift $((OPTIND-1))
 
-echo -e "Loading config from $CONFIG_FILE"
-
 # Load config if provided
 if [ -n "$CONFIG_FILE" ] && [ -f "$CONFIG_FILE" ]; then
+    validate_config_file "$CONFIG_FILE"
+    echo -e "Loading config from $CONFIG_FILE"
     source "$CONFIG_FILE"
     vprint "Loaded config from $CONFIG_FILE"
 fi
@@ -149,6 +252,13 @@ FW_PUBLIC_KEY=${FW_PUBLIC_KEY:-"$DEFAULT_FW_PUBLIC_KEY"}
 
 # Defaults
 CLIENT_NAME=${CLIENT_NAME:-"Client"}
+# Sanitize client name to prevent directory traversal (A.5)
+CLIENT_NAME=$(echo "$CLIENT_NAME" | sed 's/[^a-zA-Z0-9._-]/_/g')
+
+if [ -z "$ENDPOINT_HOST" ] || [ -z "$ENDPOINT_PORT" ]; then
+    echo -e "${RED}Error: Endpoint host and port must be specified (via -e or config).${NC}" >&2
+    exit 1
+fi
 ENDPOINT="${ENDPOINT_HOST}:$ENDPOINT_PORT"
 
 # Set DEFAULT_OUTPUT_DIR with fallback
@@ -280,7 +390,7 @@ echo "$CLIENT_PUBLIC_KEY" > "${KEY_DIR}/${CLIENT_NAME}_client_public.key"
 if [ "$GENERATE_SERVER" = true ]; then
     echo "$FW_PRIVATE_KEY" > "${KEY_DIR}/server_private.key"
 fi
-chmod 600 "${KEY_DIR}"/*
+find "$KEY_DIR" -type f -exec chmod 600 {} +
 echo -e "${YELLOW}Keys stored in $KEY_DIR (chmod 600 applied).${NC}"
 
 # Display PostUp/PostDown info
