@@ -1,6 +1,7 @@
 # wg-generator — MikroTik WireGuard Tunnel Generator
 
 **Document Last Updated**: 2026-08-02
+
 **Project Status**: Production
 
 This project generates WireGuard client configurations and MikroTik RouterOS peer commands for road-warrior VPN connections. It removes manual work for users who create site-to-site tunnels to a home router.
