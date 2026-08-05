@@ -1,143 +1,133 @@
-# MikroTik WireGuard Tunnel Generator (Improved Edition)
+# wg-generator — MikroTik WireGuard Tunnel Generator
 
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
-[![Bash](https://img.shields.io/badge/Bash-4.0%2B-brightgreen.svg)](https://www.gnu.org/software/bash/)
+**Document Last Updated**: 2026-08-02
+**Project Status**: Production
 
-A lightweight Bash script for generating WireGuard client configurations and MikroTik RouterOS peer commands. Designed for road-warrior setups (e.g., mobile devices connecting to a home router), it supports dynamic clients, QR code generation, PreSharedKeys (PSK), and optional DNS hooks via PostUp/PostDown directives.
+This project generates WireGuard client configurations and MikroTik RouterOS peer commands for road-warrior VPN connections. It removes manual work for users who create site-to-site tunnels to a home router.
 
-This project is a heavily modified derivative of [bitcanon/wireguard-tunnel-generator](https://github.com/bitcanon/wireguard-tunnel-generator), with enhancements tailored for MikroTik users and improved usability. It was built using AI-assisted development with Grok.
+## Requirements
 
-## Features
+**System dependencies:**
+- Linux with `systemd-resolved` (required for DNS PostUp/PostDown hooks)
+- MikroTik RouterOS 7 or newer
+- `wireguard-tools` (`wg`)
+- `qrencode` (optional; required for QR code generation)
+- `ipcalc` (optional; provides IP validation. The script falls back to basic regex without it.)
 
-- **Client Config Generation**: Creates `.conf` files for WireGuard clients (compatible with Android, iOS, Ubuntu, macOS apps).
-- **MikroTik RouterOS Integration**: Outputs ready-to-paste commands for adding peers to your WireGuard interface (supports `name=`, `responder=yes` for dynamic/mobile clients).
-- **QR Code Support**: Generates ANSI (terminal) and PNG QR codes for easy mobile import (via `qrencode`).
-- **PreSharedKey (PSK)**: Optional auto-generation or manual input for extra security.
-- **DNS Hooks**: Includes PostUp/PostDown directives for systemd-resolved (e.g., Ubuntu) to prioritize VPN DNS and route specific domains.
-- **Configurable Defaults**: Load sensitive/personal settings (e.g., server public key, endpoint) from a profile file to avoid hardcoding.
-- **Validation & Safety**: IP/CIDR checks, verbose mode, secure key storage (chmod 600).
-- **Full/Split Tunnel**: Defaults to full-tunnel (0.0.0.0/0) but customizable.
-- **Error Handling**: Graceful fallbacks for missing dependencies (e.g., skips QR if `qrencode` absent).
+## Quick Start
 
-Tested on Ubuntu 24.04, macOS, and compatible with MikroTik RouterOS 7.x.
+**1. Clone and set permissions:**
+```bash
+git clone <repo-url> /path/to/wg-generator
+chmod +x /path/to/wg-generator/wg_generator.sh
+```
 
-## Installation
+**2. Create a config file from the sample template:**
+```bash
+cp wg_defaults.sample ~/.wg_defaults
+# Edit ~/.wg_defaults with your router settings
+```
 
-### Dependencies
-- **Required**:
-  - `wireguard-tools` (for `wg genkey`, `wg pubkey`, `wg genpsk`).
-- **Optional** (with fallbacks):
-  - `qrencode`: For QR code generation (install via `sudo apt install qrencode` on Ubuntu).
-  - `ipcalc`: For advanced IP validation (falls back to regex if missing; `sudo apt install ipcalc`).
+**3. Run the script with a client IP in CIDR notation:**
+```bash
+./wg_generator.sh -c ~/.wg_defaults 10.112.17.10/32
+```
 
-No additional packages needed — the script is pure Bash.
-
-### Setup
-1. Clone the repo:
-   ```
-   git clone https://github.com/regul8or/mikrotik-wireguard-generator.git
-   cd mikrotik-wireguard-generator
-   chmod +x wg_generator.sh
-   ```
-2. (Optional) Create a config profile (copy `wg_defaults.sample` to `~/.wg_defaults` and edit):
-   ```
-   cp wg_defaults.sample ~/.wg_defaults
-   nano ~/.wg_defaults  # Edit your defaults (e.g., DEFAULT_FW_PUBLIC_KEY)
-   ```
+See Usage below for all options. See BACKLOG.md for the development status.
 
 ## Usage
 
-Run the script with options and a client IP/CIDR:
-```
+Run the script with one positional argument and zero or more flags:
+```bash
 ./wg_generator.sh [options] <client_ip_cidr>
 ```
 
-### Options
-- `-a <subnets,...>`: Allowed IPs (default: 0.0.0.0/0 for full tunnel).
-- `-d <dns,...>`: DNS servers (default: 1.1.1.1).
-- `-D <domain>`: DNS domain for routing in PostUp (default: sweet.home).
-- `-e <host[:port]>`: Endpoint (default: regul8or.me:51820).
-- `-n <name>`: Client/peer name (default: Client; sets RouterOS peer name).
-- `-p <pubkey>`: Server public key (if omitted, generates new).
-- `-P <postdown>`: Custom PostDown command.
-- `-r`: Enable responder=yes for RouterOS peer (for dynamic clients).
-- `-s <psk>`: PreSharedKey (generates if enabled in defaults).
-- `-u`: Disable PostUp/PostDown directives.
-- `-U <postup>`: Custom PostUp command.
-- `-v`: Verbose mode.
-- `-c <file>`: Load defaults from config file (e.g., ~/.wg_defaults).
-- `-h`: Show help.
+The `<client_ip_cidr>` argument is mandatory. It is the tunnel IP assigned to the client.
 
-### Examples
+**Options:**
 
-1. **Basic Client (Full Tunnel, Auto-PSK)**:
-   ```
-   ./wg_generator.sh -n android-phone -c ~/.wg_defaults -r 10.112.17.10/32
-   ```
-   - Outputs: `.conf` file, QR codes, RouterOS peer command.
-   - Scan QR with WireGuard app on mobile.
+- `-a <subnets,...>` — Allowed IP subnets for this peer. Default: `0.0.0.0/0`.
+- `-d <dns,...>` — DNS server addresses. Default: `1.1.1.1`.
+- `-D <domain>` — DNS domain name used in PostUp routing rules. Default: `sweet.home`.
+- `-e <host[:port]>` — Router endpoint address and optional port. Default: reads from config file.
+- `-n <name>` — Client peer name for RouterOS. Default: `Client`.
+- `-p <pubkey>` — Server public key in base64. The script generates new server keys if you omit this flag.
+- `-P <postdown>` — Custom PostDown command that replaces the default.
+- `-r` — Enable `responder=yes` for dynamic mobile clients on RouterOS.
+- `-s <psk>` — PreSharedKey in base64. The script generates one automatically if config sets `DEFAULT_GENERATE_PSK=true`.
+- `-u` — Disable PostUp and PostDown directives in the output config.
+- `-U <postup>` — Custom PostUp command that replaces the default.
+- `-v` — Enable verbose debug output on stderr.
+- `-c <file>` — Load default values from a configuration file.
+- `-V <file>` — Verify an existing WireGuard config file for correctness, then exit.
+- `-h` — Show help text and exit.
 
-2. **Custom DNS Hooks (Split DNS for .home Domain)**:
-   ```
-   ./wg_generator.sh -n ubuntu-notebook -D sweet.home -r 10.112.17.11/32
-   ```
-   - Adds PostUp: Routes `sweet.home` queries via VPN DNS.
+**Key generation behavior:**
 
-3. **Split Tunnel (No PostUp)**:
-   ```
-   ./wg_generator.sh -a "10.112.17.0/24,192.168.1.0/24" -u -n macbook 10.112.17.12/32
-   ```
-   - No DNS hooks; only tunnels specific subnets.
+The script generates keys in the following order:
 
-4. **Verbose with Custom PSK**:
-   ```
-   ./wg_generator.sh -v -s "your-manual-psk" -n test-client 10.112.17.13/32
-   ```
-   - Shows debug output; uses provided PSK.
+1. If you provide `-p`, the script uses your server public key directly.
+2. If you omit `-p`, the script generates a new server private key and derives the public key. The generated private key prints to stdout for you to copy to the router.
+3. Client keys always generate automatically. The script writes them to the output directory.
 
-Outputs are stored in `./wg-clients` (or your `DEFAULT_OUTPUT_DIR`):
-- `conf/<name>.conf`: Client config.
-- `conf/<name>.conf.png`: QR PNG.
-- `keys/<name>_client_*.key`: Private/public keys.
+**PostUp and PostDown behavior:**
 
-## Configuration Profile
+The default PostUp directive routes DNS queries for the configured domain through the VPN tunnel. The default PostDown directive reverts those DNS settings when the tunnel closes. These directives require systemd-resolved on the client host. Use `-u` to disable both directives.
 
-Use a profile file to store defaults (e.g., `~/.wg_defaults`) and load with `-c`. Example contents:
-```
-DEFAULT_ENDPOINT_PORT=51820
-DEFAULT_ENDPOINT_HOST="sweethome.com"
-DEFAULT_ALLOWED_IPS="0.0.0.0/0"  # Full tunnel
-DEFAULT_DNS="1.1.1.1"
-DEFAULT_MTU=1420
-DEFAULT_PERSISTENT_KEEPALIVE=25
-DEFAULT_INTERFACE_NAME="wg0"
-DEFAULT_OUTPUT_DIR="./wg-clients"
-DEFAULT_GENERATE_PSK=true
-DEFAULT_DNS_DOMAIN="sweet.home"
-DEFAULT_FW_PUBLIC_KEY=""
+## Configuration
+
+The script loads defaults from a profile file that you create by copying `wg_defaults.sample`:
+```bash
+cp wg_defaults.sample ~/.wg_defaults
 ```
 
-This keeps sensitive info (keys, hosts) out of the script — ideal for version control.
+Edit the copied file with your values. The script reads all `DEFAULT_*` variables from this file.
 
-## Troubleshooting
+**Configuration keys:**
 
-- **No QR?** Install `qrencode` or check path.
-- **Invalid IP?** Ensure CIDR format (e.g., /32 for single IP).
-- **DNS Issues?** Verify PostUp/PostDown (requires systemd-resolved; test with `resolvectl status` after connect).
-- **MikroTik Errors?** Paste the generated command into RouterOS terminal; ensure interface exists.
-- Logs: Use `-v` for debug.
+- `DEFAULT_ENDPOINT_PORT` — Router listening port. Default: `51820`.
+- `DEFAULT_ENDPOINT_HOST` — Router hostname or IP address.
+- `DEFAULT_ALLOWED_IPS` — Default AllowedIPs for the peer. Default: `0.0.0.0/0`.
+- `DEFAULT_DNS` — Default DNS server for client configs.
+- `DEFAULT_MTU` — Tunnel MTU value.
+- `DEFAULT_PERSISTENT_KEEPALIVE` — Keepalive interval in seconds.
+- `DEFAULT_INTERFACE_NAME` — WireGuard interface name on RouterOS. Default: `wg0`.
+- `DEFAULT_OUTPUT_DIR` — Directory for generated keys and configs. Default: `./wg-clients`.
+- `DEFAULT_GENERATE_PSK` — Generate a PreSharedKey automatically. Set to `true` or `false`.
+- `DEFAULT_DNS_DOMAIN` — DNS domain used in PostUp routing rules.
+- `DEFAULT_FW_PUBLIC_KEY` — Server public key on the router. Leave blank to generate new keys.
+
+**Config file rules:**
+
+The script validates each line in the config file. Each non-empty, non-comment line must be a `KEY=VALUE` assignment with an uppercase variable name. The script rejects lines that contain shell metacharacters such as `$()`, backticks, `eval`, or `exec`.
+
+## Repository Structure
+
+```
+.
+├── LICENSE                     # MIT License file
+├── README.md                   # This documentation file
+├── BACKLOG.md                  # Development requirements and work tracking
+│
+├── wg_defaults.sample          # Template for user configuration profiles
+└── wg_generator.sh             # Main CLI script — generate WireGuard configs and RouterOS peer commands
+```
+
+**Default output layout** (created by the script at runtime):
+```
+./wg-clients/                    # DEFAULT_OUTPUT_DIR
+├── keys/                        # Generated private and public key pairs
+│   ├── <name>_client_private.key
+│   ├── <name>_client_public.key
+│   └── server_private.key       # Only when the script generates new server keys
+└── conf/                        # Generated WireGuard config files
+    └── <name>.conf
+```
+
+The key files receive mode `600` after creation. The `<name>` placeholder comes from the `-n` flag or defaults to `Client`.
 
 ## Attribution
 
-This script is a heavily modified derivative of [bitcanon/wireguard-tunnel-generator](https://github.com/bitcanon/wireguard-tunnel-generator), licensed under MIT. Key enhancements include:
-- MikroTik RouterOS peer commands with `responder=yes`.
-- PSK generation.
-- QR code support.
-- Configurable profiles and DNS hooks.
-- Improved validation and error handling.
+This project was built using AI-assisted development. I told it what to build and the AI did a lot of typing. Commits with AI contributions are marked appropriately because I will not pretend otherwise.
 
-This project was built using AI-assisted development with Grok. I told it what to build and the AI did a lot of typing. Commits with AI contributions are marked appropriately because I'm not going to pretend otherwise.
-
-## License
-
-This project is licensed under the MIT License - see the [LICENSE](LICENSE) file for details.
+This is a derivative of [bitcanon/wireguard-tunnel-generator](https://github.com/bitcanon/wireguard-tunnel-generator).
